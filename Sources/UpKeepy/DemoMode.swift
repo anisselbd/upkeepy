@@ -116,10 +116,10 @@ enum DemoMode {
         case .gem:
             output = await stream([
                 "Updating installed gems",
+                "Updating \(package.name)",
                 "Fetching \(package.name)-\(package.newVersion).gem",
                 "Successfully installed \(package.name)-\(package.newVersion)",
-                "Parsing documentation for \(package.name)-\(package.newVersion)",
-                "Done installing documentation for \(package.name)",
+                "Gems updated: \(package.name)",
             ], onOutput: onOutput)
 
         case .system:

@@ -114,12 +114,9 @@ enum MaintenanceEngine {
 
     /// Gems périmés (`gem outdated`).
     ///
-    /// On ignore complètement le **Ruby système Apple** (`/usr/bin/gem`) : ses
-    /// gems sont livrés avec macOS, les mettre à jour nécessite `sudo` et
-    /// peut casser des composants système (CFPropertyList, bigdecimal, etc.).
+    /// Le Ruby système d'Apple est ignoré, voir `locateGem()`.
     static func checkGems() async -> [UpdatePackage] {
-        guard let gem = Shell.which("gem") else { return [] }
-        if gem == "/usr/bin/gem" || gem.hasPrefix("/System/") { return [] }
+        guard case .found(let gem) = locateGem() else { return [] }
         let result = await Shell.run("\(gem) outdated")
         var packages: [UpdatePackage] = []
         for raw in result.stdout.split(separator: "\n") {
@@ -137,6 +134,47 @@ enum MaintenanceEngine {
                 newVersion: parts[1].trimmingCharacters(in: .whitespaces)))
         }
         return packages
+    }
+
+    /// Résultat de la recherche d'un `gem` utilisable.
+    enum GemLookup: Equatable {
+        case found(String)   // chemin absolu, jamais celui d'Apple
+        case appleOnly       // seul le Ruby système est présent
+        case missing         // aucun `gem` dans le PATH
+    }
+
+    /// Point d'entrée unique pour obtenir `gem` : vérification, mise à jour et
+    /// désinstallation passent toutes par ici.
+    ///
+    /// On ignore complètement le **Ruby système Apple** (`/usr/bin/gem`) : ses
+    /// gems sont livrés avec macOS, les mettre à jour nécessite `sudo` et
+    /// peut casser des composants système (CFPropertyList, bigdecimal, etc.).
+    /// La recherche est refaite à chaque appel, car le `gem` de Homebrew peut
+    /// disparaître en cours de route si `brew upgrade ruby` échoue à se lier.
+    static func locateGem() -> GemLookup {
+        if let gem = Shell.which("gem", excluding: isAppleGem) { return .found(gem) }
+        return Shell.which("gem") == nil ? .missing : .appleOnly
+    }
+
+    /// Vrai si ce chemin mène au Ruby d'Apple, y compris via un lien symbolique.
+    private static func isAppleGem(_ path: String) -> Bool {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        return [path, resolved].contains { $0 == "/usr/bin/gem" || $0.hasPrefix("/System/") }
+    }
+
+    /// Échec explicite quand aucun `gem` utilisable n'existe. Aucune commande
+    /// n'est lancée dans ce cas.
+    private static func gemUnavailable(_ lookup: GemLookup) -> ShellResult {
+        guard lookup == .appleOnly else {
+            return ShellResult(stdout: "", stderr: "gem not found", exitCode: -1)
+        }
+        return ShellResult(stdout: "", stderr: """
+            Only Apple's system Ruby was found, and UpKeepy never modifies it.
+            No command was run.
+
+            If you installed Ruby with Homebrew, it may not be linked. Check with:
+              brew link --overwrite --dry-run ruby
+            """, exitCode: -1)
     }
 
     /// Mises à jour système macOS (`softwareupdate -l`). Lecture seule : on ne
@@ -163,9 +201,12 @@ enum MaintenanceEngine {
                        onOutput: ((String) -> Void)? = nil) async -> ShellResult {
         switch package.manager {
         case .homebrew:
-            return await Shell.run("\(brewPath) upgrade '\(package.name)'", onOutput: onOutput)
+            let result = await Shell.run("\(brewPath) upgrade '\(package.name)'", onOutput: onOutput)
+            return decorateBrewResult(result, package: package)
         case .homebrewCask:
-            return await Shell.run("\(brewPath) upgrade --cask '\(package.name)'", onOutput: onOutput)
+            // Un cask peut entraîner des formules : le lien peut échouer ici aussi.
+            let result = await Shell.run("\(brewPath) upgrade --cask '\(package.name)'", onOutput: onOutput)
+            return decorateBrewResult(result, package: package)
         case .npm:
             guard let npm = Shell.which("npm") else {
                 return ShellResult(stdout: "", stderr: "npm not found", exitCode: -1)
@@ -177,10 +218,14 @@ enum MaintenanceEngine {
                 onOutput: onOutput)
             return await decorateNpmResult(result, package: package, npm: npm)
         case .gem:
-            guard let gem = Shell.which("gem") else {
-                return ShellResult(stdout: "", stderr: "gem not found", exitCode: -1)
-            }
-            return await Shell.run("\(gem) update '\(package.name)'", onOutput: onOutput)
+            let lookup = locateGem()
+            guard case .found(let gem) = lookup else { return gemUnavailable(lookup) }
+            // `--no-document` : la génération de documentation est inutile ici et
+            // peut planter quand plusieurs versions de rdoc cohabitent, alors que
+            // le gem est bien installé.
+            let result = await Shell.run("\(gem) update '\(package.name)' --no-document",
+                                         onOutput: onOutput)
+            return await decorateGemResult(result, package: package, gem: gem)
         case .system:
             // macOS : pas d'install ciblée ici (sudo), on passe par les Réglages.
             return ShellResult(stdout: "macOS updates are handled in System Settings.",
@@ -206,9 +251,8 @@ enum MaintenanceEngine {
             return await Shell.run("\(npm) uninstall -g '\(package.name)'",
                                    onOutput: onOutput)
         case .gem:
-            guard let gem = Shell.which("gem") else {
-                return ShellResult(stdout: "", stderr: "gem not found", exitCode: -1)
-            }
+            let lookup = locateGem()
+            guard case .found(let gem) = lookup else { return gemUnavailable(lookup) }
             // `--force` car gem demande sinon confirmation interactive.
             return await Shell.run("\(gem) uninstall '\(package.name)' --force",
                                    onOutput: onOutput)
@@ -301,7 +345,167 @@ enum MaintenanceEngine {
         return version
     }
 
+    /// Même principe que `decorateNpmResult`, pour `gem update` : la commande
+    /// sort en 0 avec « Nothing to update » sans rien installer, donc seul l'état
+    /// constaté après coup fait foi.
+    private static func decorateGemResult(_ result: ShellResult,
+                                          package: UpdatePackage,
+                                          gem: String) async -> ShellResult {
+        let list = await Shell.run("\(gem) list --local --exact '\(package.name)'")
+        let actual = parseGemList(list.stdout, name: package.name)
+            .max { compareGemVersions($0, $1) == .orderedAscending }
+        // Plus récent que la cible convient : une version a pu sortir entre la
+        // vérification et l'installation.
+        let reached = actual.map {
+            compareGemVersions($0, package.newVersion) != .orderedAscending
+        } ?? false
+
+        if result.ok && reached { return result }
+
+        var header = ""
+        header += "Package: \(package.name)\n"
+        header += "Target version    : \(package.newVersion)\n"
+        header += "Installed version : \(actual ?? "not found")"
+        if !reached { header += "   ⚠️ mismatch" }
+        header += "\n"
+        header += "\n== gem log ==============================\n"
+
+        return ShellResult(
+            stdout: header + "\n" + result.stdout,
+            stderr: result.stderr,
+            exitCode: reached ? result.exitCode : max(result.exitCode, 1)
+        )
+    }
+
+    /// Place un diagnostic en tête du log quand Homebrew a installé une formule
+    /// sans réussir à la lier. La commande de réparation est seulement proposée :
+    /// `--overwrite` écrase des fichiers, la décision revient à l'utilisateur.
+    private static func decorateBrewResult(_ result: ShellResult,
+                                           package: UpdatePackage) -> ShellResult {
+        let failures = parseBrewLinkFailures(result.combined, fallbackFormula: package.name)
+        guard !failures.isEmpty else { return result }
+
+        var header = ""
+        for failure in failures {
+            header += "⚠️ \(failure.formula) was installed but not linked: its commands may be missing.\n"
+            if let file = failure.conflictingFile {
+                header += """
+                Conflicting file: \(file)
+                Fix (overwrites conflicting files):
+                  brew link --overwrite \(failure.formula)
+                Preview what would be overwritten:
+                  brew link --overwrite --dry-run \(failure.formula)
+
+
+                """
+            } else {
+                // Pas de conflit de fichier (droits, par exemple) : `--overwrite`
+                // n'y changerait rien.
+                header += "No conflicting file was reported. See the log below, then retry:\n"
+                header += "  brew link \(failure.formula)\n\n"
+            }
+        }
+        header += "== brew log =============================\n"
+
+        return ShellResult(stdout: header + "\n" + result.stdout,
+                           stderr: result.stderr,
+                           exitCode: max(result.exitCode, 1))
+    }
+
     // MARK: - Parsing
+
+    /// Une formule installée par Homebrew mais non liée.
+    struct BrewLinkFailure: Equatable {
+        let formula: String
+        let conflictingFile: String?
+    }
+
+    /// Repère les liens échoués dans la sortie de `brew upgrade`. Une même
+    /// commande peut en produire plusieurs (la formule et ses dépendances).
+    ///
+    /// Format, après la ligne « …is not symlinked into /opt/homebrew » :
+    ///   Target /opt/homebrew/chemin/du/fichier
+    ///   already exists. […]
+    ///     brew link --overwrite ruby
+    static func parseBrewLinkFailures(_ output: String,
+                                      fallbackFormula: String) -> [BrewLinkFailure] {
+        output.components(separatedBy: "is not symlinked into").dropFirst().map { block in
+            var formula: String?
+            var file: String?
+            for raw in block.split(whereSeparator: \.isNewline) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if file == nil, line.hasPrefix("Target /") {
+                    file = String(line.dropFirst("Target ".count))
+                } else if formula == nil, line.hasPrefix("brew link ") {
+                    // Le nom vient de brew : ce peut être une dépendance.
+                    formula = line.split(separator: " ").dropFirst(2)
+                        .first { !$0.hasPrefix("-") }.map(String.init)
+                }
+            }
+            return BrewLinkFailure(formula: formula ?? fallbackFormula, conflictingFile: file)
+        }
+    }
+
+    /// Versions installées d'un gem, d'après `gem list`.
+    /// Formats : "bundler (4.1.3, default: 4.1.0, 4.0.24)" et, avec plateforme,
+    /// "prism (2.3.0 arm64-darwin, 1.9.0)".
+    static func parseGemList(_ output: String, name: String) -> [String] {
+        for raw in output.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("\(name) ("), line.hasSuffix(")") else { continue }
+            return line.dropFirst(name.count + 2).dropLast()
+                .components(separatedBy: ",")
+                .compactMap { entry in
+                    entry.replacingOccurrences(of: "default:", with: "")
+                        .split(separator: " ").first.map(String.init)
+                }
+        }
+        return []
+    }
+
+    /// Compare deux versions selon l'ordre de RubyGems : segment par segment,
+    /// numériquement, un segment alphabétique (préversion) étant inférieur à
+    /// tout nombre. Ainsi 1.9 < 1.10, 2.0.rc1 < 2.0 et 1.0 = 1.0.0.
+    static func compareGemVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let left = gemVersionSegments(lhs), right = gemVersionSegments(rhs)
+        for index in 0..<max(left.count, right.count) {
+            let a = index < left.count ? left[index] : "0"
+            let b = index < right.count ? right[index] : "0"
+            let order: ComparisonResult
+            switch (Int(a), Int(b)) {
+            case let (x?, y?): order = x == y ? .orderedSame : (x < y ? .orderedAscending : .orderedDescending)
+            case (nil, _?):    order = .orderedAscending
+            case (_?, nil):    order = .orderedDescending
+            case (nil, nil):   order = a.compare(b)
+            }
+            if order != .orderedSame { return order }
+        }
+        return .orderedSame
+    }
+
+    /// Découpe "2.1.rc1" en ["2", "1", "rc", "1"], comme le fait RubyGems.
+    private static func gemVersionSegments(_ version: String) -> [String] {
+        var segments: [String] = []
+        var previous: Character?
+        for char in version {
+            defer { previous = char }
+            guard char.isNumber || char.isLetter else { continue }
+            if let previous, previous.isNumber == char.isNumber,
+               previous.isLetter == char.isLetter {
+                segments[segments.count - 1].append(char)
+            } else {
+                segments.append(String(char))
+            }
+        }
+        // RubyGems ignore les zéros placés juste avant la préversion :
+        // 2.0.0.rc2 et 2.0.rc2 désignent la même version.
+        if let letter = segments.firstIndex(where: { Int($0) == nil }) {
+            let release = segments[..<letter]
+            let kept = release.lastIndex { Int($0) != 0 }.map { $0 + 1 } ?? 0
+            segments.removeSubrange(kept..<letter)
+        }
+        return segments
+    }
 
     /// Analyse la sortie de `brew outdated --verbose`.
     /// Formats : "deno (2.8.0) < 2.8.1" ou "bruno (2.13.2) != 3.4.2".

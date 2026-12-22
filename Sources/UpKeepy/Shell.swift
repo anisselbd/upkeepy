@@ -39,10 +39,12 @@ enum Shell {
     }()
 
     /// Cherche un exécutable dans le PATH enrichi. Renvoie son chemin absolu.
-    static func which(_ binary: String) -> String? {
+    /// Les chemins refusés par `isExcluded` sont sautés, la recherche continue.
+    static func which(_ binary: String,
+                      excluding isExcluded: (String) -> Bool = { _ in false }) -> String? {
         for dir in enrichedPath.split(separator: ":") {
             let path = "\(dir)/\(binary)"
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
+            if FileManager.default.isExecutableFile(atPath: path), !isExcluded(path) { return path }
         }
         return nil
     }
