@@ -1,4 +1,4 @@
-Makes the end-of-operation summary actually show why an update failed.
+Stops reporting gem and Ruby updates as done when they were not.
 
 ## Install
 
@@ -10,21 +10,23 @@ Already installed? `brew upgrade --cask upkeepy`. Requires macOS 14 or later.
 
 ## Fix
 
-Updating everything at once kept only the **names** of the packages that failed,
-so the summary read `Failed: node-sass` and nothing more. The diagnosis was
-thrown away: target version against installed version, the likely cause, and the
-command to run. It was still available when updating a single package, but
-"Update all" is the path most people take, and it is exactly where a failure
-needs explaining.
+When `brew upgrade ruby` installed Ruby but failed to link it, Homebrew's `gem`
+disappeared and UpKeepy fell back to Apple's. Some gems then failed, and others
+were counted as updated although `gem` had answered "Nothing to update".
 
-The summary now keeps the log of every failed package, each under its own
-heading. Two things the README promises hold on that path again: a detail view
-you can expand and copy, and a banner that names the likely cause.
+- **Apple's system Ruby is never used**, for updates and uninstalls as well as
+  checks. If it is the only one available, UpKeepy says so and runs nothing.
+- **Gem updates are verified.** The installed version is read back afterwards,
+  and a gem that did not reach the target version is reported as a failure, with
+  both versions at the top of the log.
+- **Homebrew link failures are explained.** The log now opens with the formula
+  that was installed but not linked, the conflicting file, and the
+  `brew link --overwrite` command to run. UpKeepy never runs it for you, since it
+  overwrites files.
+- Gem documentation is no longer generated during updates: it could crash even
+  though the gem was installed correctly.
 
-Also trims the blank space left under a one-line summary.
+## Previously, in 1.1.1
 
-## Previously, in 1.1.0
-
-A demo mode (⏰ footer menu) that shows a simulated set of pending updates and
-ghost casks, for screenshots and demos, without running any command. Plus a fix
-for the expandable log that would not expand at all.
+The "Update all" summary keeps the log of every failed package, instead of only
+their names.
