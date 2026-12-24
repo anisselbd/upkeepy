@@ -56,7 +56,7 @@ The menu bar icon reflects the live status:
 
 ## Installation
 
-Requires macOS 14 (Sonoma) or later. The build is signed with a Developer ID and
+Requires macOS 14 (Sonoma) or later, on Apple silicon or Intel. The build is signed with a Developer ID and
 notarized by Apple: it opens without a Gatekeeper warning. 2 MB, no dependencies,
 no telemetry, no account.
 

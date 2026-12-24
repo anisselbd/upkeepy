@@ -21,8 +21,14 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 cd "$(dirname "$0")"
 
 echo "==> Compilation (release)…"
-swift build -c release
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+# Les deux architectures : macOS 14 et 15 tournent encore sur des Mac Intel, où
+# une app compilée pour Apple Silicon seulement ne s'ouvre pas.
+ARCHS=(--arch arm64 --arch x86_64)
+swift build -c release "${ARCHS[@]}"
+BIN_PATH="$(swift build -c release "${ARCHS[@]}" --show-bin-path)/${APP_NAME}"
+for arch in arm64 x86_64; do
+    lipo -archs "$BIN_PATH" | grep -qw "$arch" || { echo "✗ Architecture absente : $arch" >&2; exit 1; }
+done
 
 echo "==> Empaquetage de ${BUNDLE} (version ${VERSION})…"
 rm -rf "$BUNDLE"
