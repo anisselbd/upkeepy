@@ -38,6 +38,10 @@ struct MenuContentView: View {
                             systemSection
                         }
                     }
+
+                    if !state.notes.isEmpty {
+                        notesSection
+                    }
                 }
                 .padding(14)
                 .onGeometryChange(for: CGFloat.self) { proxy in
@@ -71,7 +75,7 @@ struct MenuContentView: View {
             }
             Button("Cancel", role: .cancel) { packageToUninstall = nil }
         } message: { pkg in
-            Text("This can't be undone. \(pkg.name) will be removed via \(pkg.manager.displayName).")
+            Text("This can't be undone. \(pkg.name) will be removed via \(pkg.manager.displayName)\(pkg.node.map { ", \($0.label)" } ?? "").")
         }
     }
 
@@ -210,16 +214,41 @@ struct MenuContentView: View {
         }
     }
 
+    // MARK: - Ce qui n'a pas été vérifié
+
+    private var notesSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(state.notes) { note in
+                Label {
+                    Text(note.text).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: note.isProblem ? "exclamationmark.triangle.fill" : "info.circle")
+                        .foregroundStyle(note.isProblem ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     // MARK: - Groupes de mises à jour
 
     private func updateGroup(_ manager: PackageManager) -> some View {
         let items = state.packages(for: manager)
+        // Plusieurs Node : on dit d'où vient chaque paquet.
+        let showsOrigin = Set(items.compactMap(\.node)).count > 1
         return VStack(alignment: .leading, spacing: 6) {
             Label("\(manager.displayName) (\(items.count))", systemImage: manager.symbol)
                 .font(.subheadline.bold())
             ForEach(items) { pkg in
                 HStack(spacing: 6) {
-                    Text(pkg.name).font(.callout)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(pkg.name).font(.callout)
+                        if showsOrigin, let node = pkg.node {
+                            Text(node.label).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Text(pkg.currentVersion)
                         .font(.caption).foregroundStyle(.secondary)

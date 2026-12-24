@@ -34,6 +34,12 @@ UpKeepy runs local package-manager commands (`brew`, `npm`, `gem`,
 account. It does not phone home, collect telemetry, or transmit any data over
 the network beyond what those tools themselves do when fetching updates.
 
+To find the tools you use in your terminal, it also starts your login shell once
+per check and reads a short list of variables from it (`PATH`, `GEM_HOME`, the
+folders of version managers, and proxy settings). Nothing else is read, and
+nothing leaves your Mac. The list is in
+[`UserEnvironment.swift`](Sources/UpKeepy/UserEnvironment.swift).
+
 Because the app shells out to these tools, the most relevant security surface is
 the construction of those commands. Review of that logic lives in
 `Sources/UpKeepy/Shell.swift` and `Sources/UpKeepy/MaintenanceEngine.swift`.

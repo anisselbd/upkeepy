@@ -22,31 +22,38 @@ struct ShellResult: Sendable {
 /// Exécution de commandes shell pour une app GUI.
 ///
 /// Une app lancée depuis le Finder **n'hérite pas** du `PATH` du shell de
-/// l'utilisateur : on reconstruit donc un `PATH` enrichi avec les emplacements
-/// usuels (Homebrew, npm global, etc.) pour retrouver `brew`, `npm`, `gem`…
+/// l'utilisateur. On part donc de celui de son terminal (`UserEnvironment`),
+/// complété par les emplacements usuels au cas où sa lecture échoue.
 enum Shell {
-    static let enrichedPath: String = {
+    /// Dossiers où chercher un exécutable, du plus prioritaire au moins prioritaire.
+    static var searchFolders: [String] {
         let home = NSHomeDirectory()
-        let extra = [
+        let terminal = (UserEnvironment.current["PATH"] ?? "").components(separatedBy: ":")
+        let usual = [
             "/opt/homebrew/bin", "/opt/homebrew/sbin",
             "/usr/local/bin", "/usr/local/sbin",
             "\(home)/.npm-global/bin",
-            "\(home)/.local/bin",
-            "/usr/bin", "/bin", "/usr/sbin", "/sbin"
+            "\(home)/.local/bin"
         ]
-        let current = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        return (extra + [current]).joined(separator: ":")
-    }()
+        let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        let inherited = (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
+        var seen: Set<String> = []
+        // Un chemin relatif dans le PATH dépendrait du dossier courant : écarté.
+        return (terminal + usual + VersionManagers.folders(home: home) + system + inherited)
+            .filter { $0.hasPrefix("/") && seen.insert($0).inserted }
+    }
 
-    /// Cherche un exécutable dans le PATH enrichi. Renvoie son chemin absolu.
-    /// Les chemins refusés par `isExcluded` sont sautés, la recherche continue.
-    static func which(_ binary: String,
-                      excluding isExcluded: (String) -> Bool = { _ in false }) -> String? {
-        for dir in enrichedPath.split(separator: ":") {
-            let path = "\(dir)/\(binary)"
-            if FileManager.default.isExecutableFile(atPath: path), !isExcluded(path) { return path }
-        }
-        return nil
+    /// Cherche un exécutable. Renvoie son chemin absolu.
+    static func which(_ binary: String) -> String? { all(binary).first }
+
+    /// Tous les exécutables de ce nom, dans l'ordre des dossiers.
+    static func all(_ binary: String) -> [String] {
+        searchFolders.map { "\($0)/\(binary)" }.filter { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Protège un chemin ou un nom pour zsh.
+    static func quote(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// Exécute une commande via `/bin/zsh -c` et renvoie son résultat.
@@ -54,7 +61,9 @@ enum Shell {
     /// Si `onOutput` est fourni, il est appelé en continu (depuis un thread de
     /// fond) avec chaque morceau de sortie, utile pour afficher la progression
     /// en direct. La sortie complète reste accumulée pour le `ShellResult` final.
+    /// `firstInPath` place un dossier en tête du `PATH` pour cette commande.
     static func run(_ command: String,
+                    firstInPath: String? = nil,
                     onOutput: ((String) -> Void)? = nil) async -> ShellResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -62,8 +71,12 @@ enum Shell {
                 process.executableURL = URL(fileURLWithPath: "/bin/zsh")
                 process.arguments = ["-c", command]
 
+                // asdf et mise lisent les versions choisies depuis le dossier courant.
+                process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+
                 var env = ProcessInfo.processInfo.environment
-                env["PATH"] = enrichedPath
+                env.merge(UserEnvironment.current) { _, terminal in terminal }
+                env["PATH"] = ([firstInPath].compactMap { $0 } + searchFolders).joined(separator: ":")
                 env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
                 env["HOMEBREW_NO_ENV_HINTS"] = "1"
                 process.environment = env

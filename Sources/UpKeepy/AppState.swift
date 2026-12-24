@@ -7,6 +7,7 @@ final class AppState: ObservableObject {
     @Published var packages: [UpdatePackage] = []
     @Published var ghosts: [GhostCask] = []
     @Published var systemUpdates: [String] = []
+    @Published var notes: [CheckNote] = []           // ce qui n'a pas pu être vérifié
     @Published var lastCheck: Date?
     @Published var log: String = ""
     @Published var busyMessage: String?
@@ -119,19 +120,28 @@ final class AppState: ObservableObject {
             packages = DemoMode.packages
             ghosts = DemoMode.ghosts
             systemUpdates = DemoMode.systemUpdates
+            notes = []
         } else {
+            // Relu à chaque passage : une version de Node a pu changer depuis.
+            await UserEnvironment.refresh()
             async let brew = MaintenanceEngine.checkHomebrew()
             async let npm = MaintenanceEngine.checkNpm()
             async let gem = MaintenanceEngine.checkGems()
             async let sys = MaintenanceEngine.checkSystem()
             let (brewRes, npmRes, gemRes, sysRes) = await (brew, npm, gem, sys)
 
-            packages = brewRes.packages + npmRes + gemRes
+            packages = brewRes.packages + npmRes.packages + gemRes.packages
+            notes = npmRes.notes + gemRes.notes
             ghosts = brewRes.ghosts
             systemUpdates = sysRes
         }
         lastCheck = Date()
-        status = totalUpdates == 0 ? .upToDate : .updatesAvailable(totalUpdates)
+        if totalUpdates > 0 {
+            status = .updatesAvailable(totalUpdates)
+        } else {
+            // Rien trouvé, mais une vérification a échoué : ne pas dire « à jour ».
+            status = notes.contains(where: \.isProblem) ? .error("Some packages weren't checked") : .upToDate
+        }
     }
 
     /// Capte la sortie en direct vers `liveOutput` (marshalé sur le main thread).

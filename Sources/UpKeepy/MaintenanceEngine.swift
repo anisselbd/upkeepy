@@ -93,31 +93,135 @@ enum MaintenanceEngine {
         return ghosts
     }
 
-    /// Paquets npm globaux périmés (`npm outdated -g --json`).
-    static func checkNpm() async -> [UpdatePackage] {
-        guard let npm = Shell.which("npm") else { return [] }
-        let result = await Shell.run("\(npm) outdated -g --json")
-        guard let data = result.stdout.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+    /// Paquets npm globaux périmés, dans toutes les installations de Node.
+    static func checkNpm() async -> (packages: [UpdatePackage], notes: [CheckNote]) {
+        let (installs, broken) = await NodeInstall.findAll()
+        guard !installs.isEmpty else {
+            if let broken {
+                let folder = (broken as NSString).abbreviatingWithTildeInPath
+                return ([], [CheckNote(text: "npm was found in \(folder) but isn't working, so its packages weren't checked.",
+                                       isProblem: true)])
+            }
+            return ([], [CheckNote(text: "npm wasn't found, so its packages aren't checked.", isProblem: false)])
+        }
 
         var packages: [UpdatePackage] = []
-        for (name, value) in obj {
-            guard let info = value as? [String: Any] else { continue }
+        var notes: [CheckNote] = []
+        await withTaskGroup(of: (Int, [UpdatePackage], CheckNote?).self) { group in
+            for (index, install) in installs.enumerated() {
+                // Installation secondaire protégée : la mise à jour échouerait à
+                // chaque fois. On le dit, sauf si l'utilisateur n'y a rien mis.
+                if index > 0, install.volta == nil, !install.isWritable {
+                    if install.hasOwnPackages {
+                        notes.append(CheckNote(text: "npm in \(install.label) needs admin rights, so its packages aren't checked.",
+                                               isProblem: false))
+                    }
+                    continue
+                }
+                group.addTask {
+                    let (found, note) = install.volta == nil
+                        ? await outdatedNpm(install) : await outdatedVolta(install)
+                    return (index, found, note)
+                }
+            }
+            var results = [[UpdatePackage]](repeating: [], count: installs.count)
+            for await (index, found, note) in group {
+                results[index] = found
+                if let note, !notes.contains(note) { notes.append(note) }
+            }
+            packages = results.flatMap { $0 }
+        }
+        return (packages, notes)
+    }
+
+    /// `npm outdated -g --json` pour une installation.
+    private static func outdatedNpm(_ install: NodeInstall) async -> ([UpdatePackage], CheckNote?) {
+        let result = await install.run("outdated -g --json")
+        return parseNpmOutdated(result.stdout, install: install)
+    }
+
+    /// Sépare « rien à mettre à jour » (`{}`) d'un échec, que npm renvoie aussi
+    /// en JSON : `{"error": {"code": "ENOTFOUND", "summary": …}}`.
+    static func parseNpmOutdated(_ output: String, install: NodeInstall) -> ([UpdatePackage], CheckNote?) {
+        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return ([], nil) }   // anciennes versions de npm : rien à signaler
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+            return ([], npmFailure(code: nil))
+        }
+        if let error = object["error"] as? [String: Any], error["current"] == nil, error["latest"] == nil {
+            return ([], npmFailure(code: error["code"] as? String))
+        }
+
+        var packages: [UpdatePackage] = []
+        for (name, value) in object {
+            // Un paquet présent plusieurs fois arrive sous forme de liste.
+            guard let info = (value as? [String: Any]) ?? (value as? [[String: Any]])?.first else { continue }
+            if NodeInstall.bundled.contains(name), !install.isHomebrew { continue }
             let current = info["current"] as? String ?? "?"
             let latest = info["latest"] as? String ?? "?"
             guard current != latest else { continue }
-            packages.append(UpdatePackage(name: name, manager: .npm,
-                                          currentVersion: current, newVersion: latest))
+            packages.append(UpdatePackage(name: name, manager: .npm, currentVersion: current,
+                                          newVersion: latest, node: install))
         }
-        return packages.sorted { $0.name < $1.name }
+        return (packages.sorted { $0.name < $1.name }, nil)
+    }
+
+    private static func npmFailure(code: String?) -> CheckNote {
+        let network = ["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "ERR_SOCKET_TIMEOUT"]
+        if let code, network.contains(code) {
+            return CheckNote(text: "npm packages weren't checked: the npm registry can't be reached.", isProblem: true)
+        }
+        return CheckNote(text: "npm packages weren't checked: npm returned an error\(code.map { " (\($0))" } ?? "").",
+                         isProblem: true)
+    }
+
+    /// Volta range chaque paquet à part, `npm outdated -g` ne les voit pas : on
+    /// lui demande sa liste, puis au registre la dernière version de chacun.
+    private static func outdatedVolta(_ install: NodeInstall) async -> ([UpdatePackage], CheckNote?) {
+        let list = await install.runVolta("list all --format plain")
+        guard list.ok else { return ([], npmFailure(code: nil)) }
+        let installed = parseVoltaList(list.stdout)
+
+        return await withTaskGroup(of: (String, String, ShellResult).self) { group in
+            for (name, version) in installed {
+                group.addTask { (name, version, await install.run("view \(Shell.quote(name)) version --json")) }
+            }
+            var packages: [UpdatePackage] = []
+            var note: CheckNote?
+            for await (name, version, result) in group {
+                let answer = try? JSONSerialization.jsonObject(with: Data(result.stdout.utf8), options: .fragmentsAllowed)
+                if let latest = answer as? String {
+                    guard latest != version else { continue }
+                    packages.append(UpdatePackage(name: name, manager: .npm, currentVersion: version,
+                                                  newVersion: latest, node: install))
+                } else {
+                    let error = (answer as? [String: Any])?["error"] as? [String: Any]
+                    note = npmFailure(code: error?["code"] as? String)
+                }
+            }
+            return (packages.sorted { $0.name < $1.name }, note)
+        }
+    }
+
+    /// Lignes du type `package @vue/cli@5.0.8 / vue / node@22.24.0 npm@built-in (default)`.
+    static func parseVoltaList(_ output: String) -> [(name: String, version: String)] {
+        output.split(whereSeparator: \.isNewline).compactMap { raw in
+            let words = raw.split(separator: " ")
+            guard words.count >= 2, words[0] == "package",
+                  let at = words[1].lastIndex(of: "@"), at != words[1].startIndex else { return nil }
+            return (String(words[1][..<at]), String(words[1][words[1].index(after: at)...]))
+        }
     }
 
     /// Gems périmés (`gem outdated`).
     ///
     /// Le Ruby système d'Apple est ignoré, voir `locateGem()`.
-    static func checkGems() async -> [UpdatePackage] {
-        guard case .found(let gem) = locateGem() else { return [] }
-        let result = await Shell.run("\(gem) outdated")
+    static func checkGems() async -> (packages: [UpdatePackage], notes: [CheckNote]) {
+        guard case .found(let gem) = await locateGem() else { return ([], []) }
+        let result = await runGem(gem, "outdated")
+        guard result.ok || !result.stdout.isEmpty else {
+            return ([], [CheckNote(text: "RubyGems weren't checked: gem returned an error.", isProblem: true)])
+        }
         var packages: [UpdatePackage] = []
         for raw in result.stdout.split(separator: "\n") {
             // Format : "name (1.0 < 2.0)"
@@ -133,7 +237,14 @@ enum MaintenanceEngine {
                 currentVersion: parts[0].trimmingCharacters(in: .whitespaces),
                 newVersion: parts[1].trimmingCharacters(in: .whitespaces)))
         }
-        return packages
+        return (packages, [])
+    }
+
+    /// Lance `gem` avec son propre Ruby en tête du PATH.
+    private static func runGem(_ gem: String, _ arguments: String,
+                               onOutput: ((String) -> Void)? = nil) async -> ShellResult {
+        await Shell.run("\(Shell.quote(gem)) \(arguments)",
+                        firstInPath: (gem as NSString).deletingLastPathComponent, onOutput: onOutput)
     }
 
     /// Résultat de la recherche d'un `gem` utilisable.
@@ -151,9 +262,34 @@ enum MaintenanceEngine {
     /// peut casser des composants système (CFPropertyList, bigdecimal, etc.).
     /// La recherche est refaite à chaque appel, car le `gem` de Homebrew peut
     /// disparaître en cours de route si `brew upgrade ruby` échoue à se lier.
-    static func locateGem() -> GemLookup {
-        if let gem = Shell.which("gem", excluding: isAppleGem) { return .found(gem) }
-        return Shell.which("gem") == nil ? .missing : .appleOnly
+    static func locateGem() async -> GemLookup {
+        let candidates = Shell.all("gem")
+        for gem in candidates where !isAppleGem(gem) {
+            if await isUsableGem(gem) { return .found(gem) }
+        }
+        return candidates.contains(where: isAppleGem) ? .appleOnly : .missing
+    }
+
+    /// Les relais de rbenv, asdf et mise portent le nom `gem` mais mènent à la
+    /// version choisie, qui peut être le Ruby d'Apple (`rbenv global system`) ou
+    /// aucune. Le chemin ne suffit donc pas : on demande à `gem` quel Ruby il lance.
+    private static func isUsableGem(_ gem: String) async -> Bool {
+        guard gem.contains("/shims/") else { return true }
+        let result = await runGem(gem, "environment")
+        guard result.ok, let ruby = parseRubyExecutable(result.stdout) else { return false }
+        return !isAppleRuby(ruby)
+    }
+
+    /// Ligne `  - RUBY EXECUTABLE: /chemin/vers/ruby` de `gem environment`.
+    static func parseRubyExecutable(_ output: String) -> String? {
+        output.split(whereSeparator: \.isNewline)
+            .first { $0.contains("RUBY EXECUTABLE:") }?
+            .components(separatedBy: "RUBY EXECUTABLE:").last?
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    static func isAppleRuby(_ path: String) -> Bool {
+        path.hasPrefix("/usr/bin/") || path.hasPrefix("/System/")
     }
 
     /// Vrai si ce chemin mène au Ruby d'Apple, y compris via un lien symbolique.
@@ -208,23 +344,23 @@ enum MaintenanceEngine {
             let result = await Shell.run("\(brewPath) upgrade --cask '\(package.name)'", onOutput: onOutput)
             return decorateBrewResult(result, package: package)
         case .npm:
-            guard let npm = Shell.which("npm") else {
+            guard let node = package.node, FileManager.default.isExecutableFile(atPath: node.npm) else {
                 return ShellResult(stdout: "", stderr: "npm not found", exitCode: -1)
             }
             // On vise la version exacte plutôt que `@latest` : c'est
             // déterministe et permet une vérification a posteriori.
-            let result = await Shell.run(
-                "\(npm) install -g '\(package.name)@\(package.newVersion)'",
-                onOutput: onOutput)
-            return await decorateNpmResult(result, package: package, npm: npm)
+            let target = Shell.quote("\(package.name)@\(package.newVersion)")
+            let result = node.volta == nil
+                ? await node.run("install -g \(target)", onOutput: onOutput)
+                : await node.runVolta("install \(target)", onOutput: onOutput)
+            return await decorateNpmResult(result, package: package, node: node)
         case .gem:
-            let lookup = locateGem()
+            let lookup = await locateGem()
             guard case .found(let gem) = lookup else { return gemUnavailable(lookup) }
             // `--no-document` : la génération de documentation est inutile ici et
             // peut planter quand plusieurs versions de rdoc cohabitent, alors que
             // le gem est bien installé.
-            let result = await Shell.run("\(gem) update '\(package.name)' --no-document",
-                                         onOutput: onOutput)
+            let result = await runGem(gem, "update '\(package.name)' --no-document", onOutput: onOutput)
             return await decorateGemResult(result, package: package, gem: gem)
         case .system:
             // macOS : pas d'install ciblée ici (sudo), on passe par les Réglages.
@@ -245,17 +381,17 @@ enum MaintenanceEngine {
             return await Shell.run("\(brewPath) uninstall --cask '\(package.name)'",
                                    onOutput: onOutput)
         case .npm:
-            guard let npm = Shell.which("npm") else {
+            guard let node = package.node, FileManager.default.isExecutableFile(atPath: node.npm) else {
                 return ShellResult(stdout: "", stderr: "npm not found", exitCode: -1)
             }
-            return await Shell.run("\(npm) uninstall -g '\(package.name)'",
-                                   onOutput: onOutput)
+            return node.volta == nil
+                ? await node.run("uninstall -g \(Shell.quote(package.name))", onOutput: onOutput)
+                : await node.runVolta("uninstall \(Shell.quote(package.name))", onOutput: onOutput)
         case .gem:
-            let lookup = locateGem()
+            let lookup = await locateGem()
             guard case .found(let gem) = lookup else { return gemUnavailable(lookup) }
             // `--force` car gem demande sinon confirmation interactive.
-            return await Shell.run("\(gem) uninstall '\(package.name)' --force",
-                                   onOutput: onOutput)
+            return await runGem(gem, "uninstall '\(package.name)' --force", onOutput: onOutput)
         case .system:
             return ShellResult(stdout: "",
                                stderr: "Not applicable to macOS updates.",
@@ -292,8 +428,8 @@ enum MaintenanceEngine {
     /// Le diagnostic est placé en TÊTE du log pour être visible sans scroller.
     private static func decorateNpmResult(_ result: ShellResult,
                                           package: UpdatePackage,
-                                          npm: String) async -> ShellResult {
-        let actual = await currentNpmVersion(package.name, npm: npm) ?? "absent"
+                                          node: NodeInstall) async -> ShellResult {
+        let actual = await currentNpmVersion(package.name, node: node) ?? "absent"
         let versionMismatch = actual != package.newVersion
         let combinedLog = result.combined
 
@@ -334,8 +470,12 @@ enum MaintenanceEngine {
 
     /// Lit la version réellement installée d'un paquet npm global.
     /// Renvoie `nil` si npm ne parvient pas à parser l'état (paquet absent ou cassé).
-    private static func currentNpmVersion(_ name: String, npm: String) async -> String? {
-        let result = await Shell.run("\(npm) list -g '\(name)' --depth=0 --json")
+    private static func currentNpmVersion(_ name: String, node: NodeInstall) async -> String? {
+        if node.volta != nil {
+            let list = await node.runVolta("list all --format plain")
+            return parseVoltaList(list.stdout).first { $0.name == name }?.version
+        }
+        let result = await node.run("list -g \(Shell.quote(name)) --depth=0 --json")
         guard let data = result.stdout.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let deps = root["dependencies"] as? [String: Any],
@@ -351,7 +491,7 @@ enum MaintenanceEngine {
     private static func decorateGemResult(_ result: ShellResult,
                                           package: UpdatePackage,
                                           gem: String) async -> ShellResult {
-        let list = await Shell.run("\(gem) list --local --exact '\(package.name)'")
+        let list = await runGem(gem, "list --local --exact '\(package.name)'")
         let actual = parseGemList(list.stdout, name: package.name)
             .max { compareGemVersions($0, $1) == .orderedAscending }
         // Plus récent que la cible convient : une version a pu sortir entre la

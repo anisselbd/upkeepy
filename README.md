@@ -14,6 +14,8 @@ but graphical and one click away, with a feature `brew` itself can't do:
 - **npm**: outdated global packages, installed at the **exact version** (not
   `@latest`) with a **post-install check** that exposes the fake successes where
   npm exits 0 even though the native module failed to compile.
+  Every Node on your Mac is checked, whether it comes from Homebrew, nvm, fnm,
+  Volta, asdf or mise, and each package is updated by the npm that installed it.
 - **RubyGems**: outdated gems (the **macOS system Ruby** is skipped, since its
   gems are managed by Apple and touching them would break things).
 - **macOS**: lists system updates and opens System Settings.

@@ -39,6 +39,17 @@ struct UpdatePackage: Identifiable, Hashable, Sendable {
     let manager: PackageManager
     let currentVersion: String
     let newVersion: String
+    /// Installation de Node d'où vient le paquet (npm uniquement).
+    var node: NodeInstall? = nil
+}
+
+/// Ce qui n'a pas pu être vérifié. Sans ces notes, « rien à mettre à jour » et
+/// « je n'ai pas pu regarder » s'afficheraient de la même façon.
+struct CheckNote: Identifiable, Hashable, Sendable {
+    let text: String
+    /// Vrai si une vérification a échoué, faux pour une simple information.
+    let isProblem: Bool
+    var id: String { text }
 }
 
 /// Un cask « fantôme » : Homebrew le croit installé, mais son application
