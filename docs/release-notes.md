@@ -1,4 +1,4 @@
-Stops reporting gem and Ruby updates as done when they were not.
+Finds npm and gem wherever your terminal finds them.
 
 ## Install
 
@@ -10,23 +10,21 @@ Already installed? `brew upgrade --cask upkeepy`. Requires macOS 14 or later.
 
 ## Fix
 
-When `brew upgrade ruby` installed Ruby but failed to link it, Homebrew's `gem`
-disappeared and UpKeepy fell back to Apple's. Some gems then failed, and others
-were counted as updated although `gem` had answered "Nothing to update".
+UpKeepy only looked for npm in a few fixed folders. If your Node came from nvm,
+fnm, Volta, asdf or mise, its global packages were never checked, and the app
+said everything was up to date.
 
-- **Apple's system Ruby is never used**, for updates and uninstalls as well as
-  checks. If it is the only one available, UpKeepy says so and runs nothing.
-- **Gem updates are verified.** The installed version is read back afterwards,
-  and a gem that did not reach the target version is reported as a failure, with
-  both versions at the top of the log.
-- **Homebrew link failures are explained.** The log now opens with the formula
-  that was installed but not linked, the conflicting file, and the
-  `brew link --overwrite` command to run. UpKeepy never runs it for you, since it
-  overwrites files.
-- Gem documentation is no longer generated during updates: it could crash even
-  though the gem was installed correctly.
+- **UpKeepy now looks where your terminal looks**, with zsh, bash and fish. The
+  same goes for `gem` with rbenv, asdf and mise.
+- **Every Node on your Mac is checked.** When there are several, each package
+  shows where it comes from, and is updated by the npm that installed it.
+- **Volta packages are supported**, including updates and uninstalls.
+- **No more false "up to date".** If npm is missing, broken or offline, UpKeepy
+  says so.
+- Apple's system Ruby is still never touched, even when rbenv or asdf points to it.
+- `npm` and `corepack` themselves are only offered for Homebrew's Node. Elsewhere
+  they follow the version of Node, and the latest npm can break an older one.
 
-## Previously, in 1.1.1
+## Previously, in 1.1.2
 
-The "Update all" summary keeps the log of every failed package, instead of only
-their names.
+Gem and Ruby updates are no longer reported as done when they were not.
