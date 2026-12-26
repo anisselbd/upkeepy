@@ -1,4 +1,4 @@
-Runs on Intel Macs.
+UpKeepy can now open by itself when you log in.
 
 ## Install
 
@@ -9,13 +9,19 @@ brew install --cask anisselbd/tap/upkeepy
 Already installed? `brew upgrade --cask upkeepy`. Requires macOS 14 or later, on
 Apple silicon or Intel.
 
+## New
+
+- **Launch at login.** Turn it on in the clock menu, at the bottom of the window.
+  It is off by default.
+
+## Better
+
+- UpKeepy now tells you about updates released while your Mac was off. Before,
+  the first check after a restart stayed silent.
+- The first check waits for the network, so it no longer fails when Wi-Fi is
+  still connecting.
+
 ## Fix
 
-Previous versions were built for Apple silicon only, and could not be opened on
-an Intel Mac. UpKeepy is now a universal app. Nothing changes on Apple silicon.
-
-## Previously, in 1.1.3
-
-UpKeepy finds npm and gem wherever your terminal finds them: Homebrew, nvm, fnm,
-Volta, asdf, mise and rbenv. Every Node on your Mac is checked, and the app says
-so when something could not be checked.
+- Automatic checks now start even if you haven't answered the notification
+  request yet.
