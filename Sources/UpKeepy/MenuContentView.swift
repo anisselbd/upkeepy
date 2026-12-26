@@ -60,6 +60,9 @@ struct MenuContentView: View {
         .task {
             if state.lastCheck == nil { await state.checkAll() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            state.refreshLaunchAtLogin()
+        }
         .confirmationDialog(
             packageToUninstall.map { "Uninstall \($0.name)?" } ?? "",
             isPresented: Binding(
@@ -345,6 +348,13 @@ struct MenuContentView: View {
                     Divider()
                     Text("Off").tag(0)
                 }
+
+                Divider()
+
+                Toggle("Launch at login", isOn: Binding(
+                    get: { state.launchAtLogin },
+                    set: { state.setLaunchAtLogin($0) }
+                ))
 
                 Divider()
 

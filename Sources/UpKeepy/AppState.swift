@@ -44,6 +44,9 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Ouverture à chaque session, telle que macOS la connaît.
+    @Published private(set) var launchAtLogin = LoginItem.isEnabled
+
     private static let intervalKey = "checkIntervalMinutes"
     private static let demoKey = "demoMode"
     private var schedulerTask: Task<Void, Never>?
@@ -55,9 +58,14 @@ final class AppState: ObservableObject {
         // Absent des defaults enregistrés : false tant que rien n'a été choisi.
         self.demoMode = UserDefaults.standard.bool(forKey: Self.demoKey)
 
+        // À part : tant que la question reste sans réponse, l'appel ne rend pas la
+        // main, et aucun contrôle ne se ferait.
+        Task { await Notifications.requestPermissionIfNeeded() }
+
         Task { @MainActor in
-            await Notifications.requestPermissionIfNeeded()
-            await checkAll()
+            await NetworkReadiness.wait(upTo: .seconds(120))
+            // Déjà fait si l'utilisateur a ouvert le menu pendant l'attente.
+            if lastCheck == nil { await automaticCheck() }
             startScheduler()
         }
     }
@@ -72,24 +80,41 @@ final class AppState: ObservableObject {
                 guard minutes > 0 else { return }
                 try? await Task.sleep(for: .seconds(minutes * 60))
                 if Task.isCancelled { return }
-                await self?.scheduledCheck()
+                await self?.automaticCheck()
             }
         }
     }
 
     /// Check automatique : silencieux mais envoie une notif si de NOUVELLES
     /// mises à jour apparaissent (pas à chaque tour quand rien ne change).
-    private func scheduledCheck() async {
-        guard !isBusy else { return }
-        let before = totalUpdates
-        await checkAll()
-        let delta = totalUpdates - before
-        if delta > 0 {
-            let s = delta > 1 ? "s" : ""
+    private func automaticCheck() async {
+        let new = await checkAll()
+        // « Off » : l'app regarde encore à son lancement, mais ne dérange pas.
+        if new > 0 && checkIntervalMinutes > 0 {
             Notifications.send(
                 title: "UpKeepy",
-                body: "\(delta) new update\(s) available")
+                body: "\(new) new update\(new > 1 ? "s" : "") available")
         }
+    }
+
+    // MARK: - Ouverture à la connexion
+
+    /// L'état a pu changer dans les Réglages Système depuis la dernière lecture.
+    func refreshLaunchAtLogin() {
+        let current = LoginItem.isEnabled
+        if current != launchAtLogin { launchAtLogin = current }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try LoginItem.set(enabled)
+        } catch {
+            let problem = error as? LoginItem.Problem ?? .failed(error.localizedDescription)
+            lastResult = OperationResult(
+                success: false, title: problem.title, detail: problem.detail, duration: 0)
+            if problem == .needsApproval { LoginItem.openSettings() }
+        }
+        refreshLaunchAtLogin()
     }
 
     var totalUpdates: Int { packages.count + systemUpdates.count }
@@ -107,11 +132,14 @@ final class AppState: ObservableObject {
 
     // MARK: - Actions
 
-    func checkAll() async {
-        guard !isBusy else { return }
+    /// Renvoie le nombre de mises à jour jamais vues auparavant.
+    @discardableResult
+    func checkAll() async -> Int {
+        guard !isBusy else { return 0 }
         status = .checking
         busyMessage = "Checking…"
         defer { busyMessage = nil }
+        var new = 0
 
         if demoMode {
             // Bref délai : sans lui, l'état « Checking » n'est jamais visible,
@@ -134,6 +162,7 @@ final class AppState: ObservableObject {
             notes = npmRes.notes + gemRes.notes
             ghosts = brewRes.ghosts
             systemUpdates = sysRes
+            new = SeenUpdates.record(packages: packages, system: systemUpdates)
         }
         lastCheck = Date()
         if totalUpdates > 0 {
@@ -142,6 +171,7 @@ final class AppState: ObservableObject {
             // Rien trouvé, mais une vérification a échoué : ne pas dire « à jour ».
             status = notes.contains(where: \.isProblem) ? .error("Some packages weren't checked") : .upToDate
         }
+        return new
     }
 
     /// Capte la sortie en direct vers `liveOutput` (marshalé sur le main thread).

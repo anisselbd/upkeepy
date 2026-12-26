@@ -30,8 +30,9 @@ but graphical and one click away, with a feature `brew` itself can't do:
   what the machine actually has. No command is run while it is on, and a DEMO
   badge stays visible in the header.
 - **Periodic background checks** (30 min / 1 h / 6 h / 24 h, adjustable from the
-  ⏰ menu in the footer) + a **system notification** when new updates appear
-  between two checks.
+  ⏰ menu in the footer) + a **system notification** when new updates appear,
+  including those released while your Mac was off.
+- **Launch at login**: a toggle in the same ⏰ menu, off by default.
 
 ## Granularity
 
@@ -82,8 +83,7 @@ cd upkeepy
 open UpKeepy.app  # launches the app (icon in the menu bar)
 ```
 
-To launch it at every startup: System Settings → General → Login Items → add
-`UpKeepy.app`.
+To open it every time you log in, turn on **Launch at login** in the ⏰ menu.
 
 ## Architecture
 
@@ -93,6 +93,9 @@ To launch it at every startup: System Settings → General → Login Items → a
 | `Shell.swift` | command execution with an enriched `PATH` (a GUI app does not inherit the shell's PATH) |
 | `MaintenanceEngine.swift` | business logic: checks, parsing, updates, ghost detection |
 | `AppState.swift` | observable state (`@MainActor`) shared by the UI |
+| `SeenUpdates.swift` | remembers known updates across launches, so only new ones are announced |
+| `LoginItem.swift` | launch at login, through `SMAppService` |
+| `NetworkReadiness.swift` | waits for the network before the first check |
 | `MenuContentView.swift` | SwiftUI interface of the popover |
 | `UpKeepyApp.swift` | `MenuBarExtra` entry point |
 | `Tools/make-icon.swift` | generates the app icon in code (Core Graphics) |
@@ -109,9 +112,8 @@ iconutil -c icns AppIcon.iconset -o Resources/AppIcon.icns
 
 - macOS updates are listed but not applied inside the app (`sudo` elevation is
   not handled): UpKeepy opens System Settings to finish them.
-- No built-in launch-at-startup yet (add it by hand for now, see above).
 
-What's next (demo mode, launch at startup, grouped updates) lives in
+What's next (updating one group at a time, better error hints) lives in
 [`ROADMAP.md`](ROADMAP.md).
 
 ## License

@@ -26,6 +26,11 @@ Notification système (`UserNotifications`) envoyée uniquement quand de
 nouvelles MAJ apparaissent entre deux ticks. Réglage via menu ⏰ dans le
 pied de page.
 
+### ✅ Lancement à l'ouverture de session *(livré)*
+Case dans le menu ⏰, via `SMAppService.mainApp`. macOS garde le réglage, l'app
+le relit à chaque ouverture du menu. Le premier contrôle attend le réseau, et
+annonce ce qui est sorti pendant que le Mac était éteint.
+
 ### Bouton « Tout mettre à jour ce groupe »
 Sur l'en-tête de chaque gestionnaire (Homebrew, npm, gem…), un bouton qui
 itère uniquement sur ce groupe avec sa propre barre `X/N`.
@@ -47,10 +52,6 @@ nécessite une élévation propre. Possibilités :
 - Helper privilégié via SMJobBless (workflow Apple complexe).
 - Voie pragmatique : exposer un copier-coller de la commande sudo + lancer
   Terminal sur celle-ci.
-
-### Lancement automatique au démarrage
-Aujourd'hui : ajout manuel dans Réglages Système → Général → Ouverture.
-Cible : toggle in-app via `SMAppService.mainApp.register()` (macOS 13+).
 
 ### Tests unitaires
 Le code le plus fragile est le parsing :
